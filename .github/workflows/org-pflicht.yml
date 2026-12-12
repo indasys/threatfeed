@@ -1,0 +1,203 @@
+name: Org-Pflicht
+
+# Kopie von org-pflicht.yml aus indasys/.github für dieses öffentliche Repo.
+# GitHub kann einen Workflow aus dem privaten Repo indasys/.github nicht als Pflicht für
+# ein öffentliches Repo setzen ("Workflows cannot be required from a less visible
+# repository"). threatfeed ist deshalb aus dem Org-Ruleset 28944714 ausgenommen, die Jobs
+# unten sind über ein Repo-Ruleset Pflicht. Jobnamen und Inhalt wie im Original, damit
+# Nachweise und Status-Checks gleich heißen.
+# Pflege: Bei jeder Änderung an indasys/.github org-pflicht.yml diese Datei per PR angleichen
+# (Hinweis im README von indasys/.github, Wiki SDLC GitHub).
+
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  gitleaks:
+    name: gitleaks (org)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: gitleaks installieren (Prüfsumme geprüft)
+        run: |
+          set -euo pipefail
+          V=8.30.1
+          SHA=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+          curl -fsSL -o /tmp/gitleaks.tgz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${V}/gitleaks_${V}_linux_x64.tar.gz"
+          echo "${SHA}  /tmp/gitleaks.tgz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tgz -C /tmp gitleaks
+          sudo mv /tmp/gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+
+      - name: gitleaks (Commits des PR)
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          # gitleaks endet bei ungültigem Bereich mit Exit 0, ohne zu scannen.
+          # Deshalb den Bereich vorher selbst prüfen, sonst wäre der Check falsch grün.
+          [ -n "${BASE}" ] && [ -n "${HEAD}" ] || { echo "BASE oder HEAD fehlt"; exit 1; }
+          N=$(git rev-list --count "${BASE}..${HEAD}")
+          echo "Commits im PR: ${N}"
+          gitleaks git --log-opts="${BASE}..${HEAD}" --redact --no-banner --exit-code 1 .
+
+  sast:
+    name: sast (org)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Semgrep (nur neue Funde des PR)
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          # Semgrep CE, Version und Digest fest gepinnt.
+          IMAGE: semgrep/semgrep:1.188.0@sha256:6b9720fe4840fd9469f9189ce61a8cfa5ff6200c786e7ef5a822c3ec58f880c8
+        run: |
+          set -euo pipefail
+          [ -n "${BASE}" ] || { echo "Basis des PR fehlt"; exit 1; }
+          git cat-file -e "${BASE}^{commit}" || { echo "Basis ${BASE} nicht im Checkout"; exit 1; }
+          OUT="${RUNNER_TEMP}/semgrep"
+          mkdir -p "${OUT}"
+          # Semgrep 1.188.0 verlangt mcp==1.29.0 (CVE-2026-115563, HIGH). Deshalb vor dem
+          # Scan auf die gefixte 1.30.0 anheben, Wheel per SHA256 geprüft. Bringt ein
+          # neues Image eine andere mcp-Version mit, entfällt das und der Job warnt. Getestet:
+          # Scan und Semgrep laufen damit normal. Entfernen, sobald Semgrep in
+          # cli/pyproject.toml eine gefixte mcp-Version verlangt (Dependabot erkennt das nicht).
+          docker run --rm --user 0 \
+            -v "${PWD}:/src" -w /src -v "${OUT}:/out" \
+            -e BASE -e SEMGREP_ENABLE_VERSION_CHECK=0 \
+            "${IMAGE}" sh -euc '
+              v=$(python3 -c "import importlib.metadata as m; print(m.version(\"mcp\"))")
+              if [ "${v}" = "1.29.0" ]; then
+                echo "mcp==1.30.0 --hash=sha256:666edb5009503e1047c9d60346a756f94b261f05cc2625f23d41c728ffc484d0" > /tmp/req.txt
+                pip install -q --no-deps --require-hashes --break-system-packages --root-user-action=ignore -r /tmp/req.txt
+              else
+                echo "::warning title=sast (org)::Das Semgrep-Image bringt jetzt mcp ${v} mit. Den mcp-Schritt in indasys/.github org-pflicht.yml entfernen (TANSS #350219)."
+              fi
+              git config --global --add safe.directory /src
+              semgrep scan --config p/default --metrics=off --baseline-commit "${BASE}" \
+                --text --json-output=/out/semgrep.json .
+            '
+          # Ohne --error endet Semgrep bei Funden mit 0, ein Fehlercode heißt also,
+          # dass der Scan selbst gescheitert ist (dann bricht set -e oben ab).
+          n_err=$(jq '.errors | length' "${OUT}/semgrep.json")
+          if [ "${n_err}" -gt 0 ]; then
+            echo "Semgrep meldet ${n_err} Fehler beim Scan:"
+            jq -r '.errors[] | "  \(.type // "?"): \(.message // "" | tostring | .[0:300])"' "${OUT}/semgrep.json"
+          fi
+          bad=$(jq '[.results[] | select(.extra.severity as $s | ["ERROR","WARNING","HIGH","CRITICAL"] | index($s))]' "${OUT}/semgrep.json")
+          n_all=$(jq '.results | length' "${OUT}/semgrep.json")
+          n_bad=$(jq length <<<"${bad}")
+          echo
+          echo "Neue Funde im PR: ${n_all}, davon blockierend: ${n_bad}"
+          if [ "${n_bad}" -gt 0 ]; then
+            jq -r '.[] | "  \(.extra.severity)  \(.check_id)  \(.path):\(.start.line)"' <<<"${bad}"
+            echo
+            echo "Beheben oder, falls Fehlalarm, im Code mit # nosemgrep: <regel-id> plus Begründung freigeben."
+            exit 1
+          fi
+
+  dast-pflicht:
+    name: dast-pflicht (org)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: DAST eingebunden oder Ausnahme begründet
+        run: |
+          set -euo pipefail
+          if grep -rqsE 'uses:[[:space:]]*indasys/\.github/\.github/workflows/container-dast\.yml@[0-9a-f]{40}' .github/workflows/; then
+            echo "DAST ist eingebunden:"
+            grep -rnsE 'container-dast\.yml@' .github/workflows/ | sed 's/^/  /'
+            exit 0
+          fi
+          A=.github/dast-ausnahme.md
+          if [ -f "${A}" ]; then
+            b=$(grep -iE '^[*_ -]*Begründung:[*_ ]*[^[:space:]]' "${A}" | head -1 || true)
+            f=$(grep -iE '^[*_ -]*Freigabe CISO:[*_ ]*[^[:space:]]' "${A}" | head -1 || true)
+            if [ -n "${b}" ] && [ -n "${f}" ]; then
+              echo "Begründete Ausnahme in ${A}:"; echo "  ${b}"; echo "  ${f}"
+              exit 0
+            fi
+            echo "${A} ist unvollständig: Zeilen 'Begründung:' und 'Freigabe CISO:' müssen ausgefüllt sein."
+            exit 1
+          fi
+          echo "Kein DAST eingebunden und keine Ausnahme."
+          echo "Entweder container-dast.yml aus indasys/.github per Commit-SHA in die CI einbinden (siehe README)"
+          echo "oder ${A} mit 'Begründung:' und 'Freigabe CISO:' anlegen, z. B. für Repos ohne HTTP-Schnittstelle."
+          exit 1
+
+  ci-gate:
+    name: ci-gate (org)
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - name: Auf alle anderen CI-Läufe warten und Ergebnis prüfen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          [ -n "${SHA}" ] || { echo "Commit des PR fehlt"; exit 1; }
+          # Kurz warten, damit alle Workflows des Ereignisses angelegt sind.
+          sleep 30
+          deadline=$((SECONDS + 4200))
+          last=""
+          while :; do
+            # Je Workflow und Ereignis zählt nur der neueste Lauf (Wiederholungen,
+            # durch concurrency abgebrochene Vorläufer). Org-Pflicht selbst zählt nicht.
+            latest=$(gh api --paginate "repos/${REPO}/actions/runs?head_sha=${SHA}&per_page=100" \
+              --jq '.workflow_runs[]' | jq -s --argjson me "${RUN_ID}" '
+                [ .[] | select(.id != $me and .name != "Org-Pflicht") ]
+                | group_by([.workflow_id, .event])
+                | map(max_by(.created_at))
+                | map({name, event, status, url: .html_url,
+                       conclusion: (if .status == "completed" then .conclusion else .status end)})')
+            # Laufend zählt nur, was noch abgearbeitet wird. "waiting" oder
+            # "action_required" warten auf einen Menschen und gelten als nicht grün.
+            pending=$(jq '[.[] | select(.status as $s | ["queued","in_progress","requested","pending"] | index($s))] | length' <<<"${latest}")
+            sig=$(jq -c 'map([.name, .event, .status, .conclusion])' <<<"${latest}")
+            if [ "${pending}" -eq 0 ] && [ "${sig}" = "${last}" ]; then
+              break
+            fi
+            if [ "${SECONDS}" -ge "${deadline}" ]; then
+              echo "Zeit abgelaufen, noch nicht fertig:"
+              jq -r '.[] | select(.status != "completed") | "  \(.name) (\(.event)): \(.status)"' <<<"${latest}"
+              exit 1
+            fi
+            last="${sig}"
+            sleep 20
+          done
+          echo "CI-Läufe für ${SHA}:"
+          jq -r '.[] | "  \(.conclusion)\t\(.name) (\(.event))"' <<<"${latest}"
+          bad=$(jq '[.[] | select(.conclusion as $c | ["success","skipped","neutral"] | index($c) | not)]' <<<"${latest}")
+          if [ "$(jq length <<<"${bad}")" -gt 0 ]; then
+            echo
+            echo "Nicht grün:"
+            jq -r '.[] | "  \(.name) (\(.event)): \(.conclusion)  \(.url)"' <<<"${bad}"
+            echo
+            echo "Bei action_required wartet der Lauf auf Freigabe in Actions. Danach ci-gate neu starten."
+            exit 1
+          fi
+          echo "Alle CI-Läufe grün."
