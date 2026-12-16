@@ -102,7 +102,7 @@ jobs:
             done
           fi
           while read -r img; do
-            [ -n "${img}" ] && pull "${img}"
+            if [ -n "${img}" ]; then pull "${img}"; fi
           done <<<"$(sort -u <<<"${list}")"
 
       - name: Semgrep (nur neue Funde des PR)
