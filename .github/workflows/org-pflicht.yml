@@ -57,17 +57,58 @@ jobs:
     name: sast (org)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      # Semgrep CE, Version und Digest fest gepinnt.
+      SEMGREP_IMAGE: semgrep/semgrep:1.188.0@sha256:6b9720fe4840fd9469f9189ce61a8cfa5ff6200c786e7ef5a822c3ec58f880c8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Docker-Hub robust (Mirror plus Wiederholungen)
+        # Gleiche Logik wie .github/actions/docker-robust: Docker Hub lehnt Pulls von Runnern
+        # zeitweise mit 401/429 ab. mirror.gcr.io als Mirror (Digests unverändert, sonst weiter
+        # direkt von Docker Hub) und Images vorab mit bis zu drei Versuchen ziehen.
+        env:
+          IMAGES: ${{ env.SEMGREP_IMAGE }}
+          DOCKERFILE: ""
+        run: |
+          set -euo pipefail
+          f=/etc/docker/daemon.json
+          cur=$(sudo cat "${f}" 2>/dev/null || true)
+          [ -n "${cur}" ] || cur='{}'
+          jq '."registry-mirrors" = ["https://mirror.gcr.io"]' <<<"${cur}" | sudo tee "${f}.neu" >/dev/null
+          sudo mv "${f}.neu" "${f}"
+          sudo systemctl restart docker
+          timeout 60 sh -c 'until docker info >/dev/null 2>&1; do sleep 1; done'
+          echo "Registry-Mirror: $(docker info --format '{{json .RegistryConfig.Mirrors}}')"
+          pull() {
+            local i
+            for i in 1 2 3; do
+              docker pull -q "$1" && return 0
+              echo "::warning title=docker-robust::Pull von $1 fehlgeschlagen (Versuch ${i} von 3)"
+              [ "${i}" -lt 3 ] && sleep $((i * 20))
+            done
+            return 1
+          }
+          list="${IMAGES}"
+          if [ -n "${DOCKERFILE}" ] && [ -f "${DOCKERFILE}" ]; then
+            stages=$(grep -ioP '^\s*FROM\s.*\sAS\s+\K\S+' "${DOCKERFILE}" || true)
+            for img in $(grep -ioP '^\s*FROM\s+(--platform=\S+\s+)?\K\S+' "${DOCKERFILE}"); do
+              case "${img}" in *'$'*|scratch) continue ;; esac
+              grep -qixF "${img}" <<<"${stages}" && continue
+              list+=$'\n'"${img}"
+            done
+          fi
+          while read -r img; do
+            [ -n "${img}" ] && pull "${img}"
+          done <<<"$(sort -u <<<"${list}")"
+
       - name: Semgrep (nur neue Funde des PR)
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-          # Semgrep CE, Version und Digest fest gepinnt.
-          IMAGE: semgrep/semgrep:1.188.0@sha256:6b9720fe4840fd9469f9189ce61a8cfa5ff6200c786e7ef5a822c3ec58f880c8
+          IMAGE: ${{ env.SEMGREP_IMAGE }}
         run: |
           set -euo pipefail
           [ -n "${BASE}" ] || { echo "Basis des PR fehlt"; exit 1; }
